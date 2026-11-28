@@ -376,9 +376,9 @@ def fmt_api_post(t, users):
     pm = t.get("public_metrics") or {}
     note = t.get("note_tweet") or {}
     text = note.get("text") or t.get("text") or ""
-    for u in ((note.get("entities") or {}).get("urls") or []) + ((t.get("entities") or {}).get("urls") or []):
-        if u.get("url") and u.get("expanded_url"):
-            text = text.replace(u["url"], u["expanded_url"])
+    for link in ((note.get("entities") or {}).get("urls") or []) + ((t.get("entities") or {}).get("urls") or []):
+        if link.get("url") and link.get("expanded_url"):
+            text = text.replace(link["url"], link["expanded_url"])
     head = "@%s (%s) · %s · %s" % (u.get("username", "?"), u.get("name", ""), utc(iso=t.get("created_at")),
                                   post_url(u.get("username"), t.get("id")))
     m = " · ".join("%s %s" % (k, compact(pm[f])) for k, f in [("likes", "like_count"), ("reposts", "retweet_count"),
