@@ -340,7 +340,7 @@ def api_search(query, max_results, archive, sort, start=None, end=None, next_tok
                         "Ask the user before raising it." % (used, DAILY_POST_CAP))
     params = {
         "query": query, "max_results": str(max_results), "sort_order": sort,
-        "tweet.fields": "created_at,public_metrics,conversation_id,referenced_tweets,note_tweet,author_id,lang",
+        "tweet.fields": "created_at,public_metrics,conversation_id,referenced_tweets,note_tweet,author_id,lang,entities",
         "expansions": "author_id", "user.fields": "username,name",
     }
     if start:
@@ -374,7 +374,11 @@ def api_search(query, max_results, archive, sort, start=None, end=None, next_tok
 def fmt_api_post(t, users):
     u = users.get(t.get("author_id")) or {}
     pm = t.get("public_metrics") or {}
-    text = (t.get("note_tweet") or {}).get("text") or t.get("text") or ""
+    note = t.get("note_tweet") or {}
+    text = note.get("text") or t.get("text") or ""
+    for u in ((note.get("entities") or {}).get("urls") or []) + ((t.get("entities") or {}).get("urls") or []):
+        if u.get("url") and u.get("expanded_url"):
+            text = text.replace(u["url"], u["expanded_url"])
     head = "@%s (%s) · %s · %s" % (u.get("username", "?"), u.get("name", ""), utc(iso=t.get("created_at")),
                                   post_url(u.get("username"), t.get("id")))
     m = " · ".join("%s %s" % (k, compact(pm[f])) for k, f in [("likes", "like_count"), ("reposts", "retweet_count"),

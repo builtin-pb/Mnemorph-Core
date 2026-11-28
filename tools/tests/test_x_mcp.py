@@ -34,7 +34,8 @@ class FakeAPI:
                     'includes': {'users': [{'id': 'u3', 'username': 'carol', 'name': 'Carol'}]}, 'meta': {}}
         else:
             data = {'data': [
-                {'id': '102', 'author_id': 'u1', 'text': '3/3 cut', 'note_tweet': {'text': '3/3 full text'},
+                {'id': '102', 'author_id': 'u1', 'text': '3/3 cut', 'note_tweet': {'text': '3/3 full text https://t.co/a',
+                 'entities': {'urls': [{'url': 'https://t.co/a', 'expanded_url': 'https://arxiv.org/abs/0000.00001'}]}},
                  'created_at': '2026-01-02T03:00:00.000Z', 'public_metrics': {'like_count': 12000}},
                 {'id': '101', 'author_id': 'u1', 'text': '2/3', 'created_at': '2026-01-02T02:00:00.000Z'},
                 {'id': '100', 'author_id': 'u1', 'text': 'root', 'created_at': '2026-01-02T01:00:00.000Z'}],
@@ -99,7 +100,8 @@ class XTests(unittest.TestCase):
         api = FakeAPI()
         with patch.object(x, 'http_json', api), patch.object(x, 'bearer', lambda: 'T'):
             out = x.tool_x_search({'query': 'from:alice', 'max_results': 3, 'start_time': '2026-01-01'})
-        self.assertIn('3/3 full text', out)
+        self.assertIn('3/3 full text https://arxiv.org/abs/0000.00001', out)
+        self.assertNotIn('t.co', out)
         self.assertIn('https://x.com/alice/status/102', out)
         self.assertIn('next_token=abc', out)
         self.assertIn('3 posts', out)
