@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Append the messages the user typed to Codex and Claude Code to src/record/.
+"""Append the messages the user typed to Codex, Claude Code and Antigravity to src/record/.
 
 `append` reads the hosts' native transcripts, keeps only human-typed messages,
 redacts credentials and appends entries that are not yet recorded. `check`
@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
@@ -211,7 +212,7 @@ def stance(text: str, agent_text: str = "") -> str:
 
 def display_path(path: Path) -> str:
     try:
-        return "~/" + str(path.resolve().relative_to(HOME.resolve()))
+        return "~/" + path.resolve().relative_to(HOME.resolve()).as_posix()
     except ValueError:
         return str(path)
 
@@ -1014,6 +1015,237 @@ def codex_project_status(sessions: Path, archived: set[str], policy: Policy, rec
             entry["recorded_before"] = True
 
 
+# --- Antigravity ----------------------------------------------------------
+
+_AGY_STRIP = re.compile(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)\b[^>]*>.*?</\1>\s*", re.S)
+_AGY_USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_AGY_ARCHIVED = re.compile(r"\barchived\s*:\s*true\b")
+
+
+def agy_data_dirs(gemini_home: Path) -> list[Path]:
+    """Return all Antigravity surface data directories (CLI, App, IDE, SSH) holding brain/."""
+    if not gemini_home.is_dir():
+        return []
+    if (gemini_home / "brain").is_dir():
+        return [gemini_home]
+    return sorted(p for p in gemini_home.glob("antigravity*") if p.is_dir() and (p / "brain").is_dir())
+
+
+def _decode_file_uri(uri: str) -> str | None:
+    if not isinstance(uri, str) or not uri:
+        return None
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.scheme != "file":
+        return None
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        return None
+    path = urllib.parse.unquote(parsed.path)
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:", path):
+        path = path[1:]
+    return path or None
+
+
+def _agy_metadata(data_dir: Path) -> dict[str, dict]:
+    """Load workspace cwd and parent/nesting metadata from conversation_summaries.db."""
+    db_path = data_dir / "conversation_summaries.db"
+    if not db_path.is_file():
+        return {}
+    metas: dict[str, dict] = {}
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            rows = conn.execute(
+                "select conversation_id, workspace_uris, source, parent_conversation_id, nesting_depth "
+                "from conversation_summaries"
+            )
+            for cid, raw_uris, source, parent_id, depth in rows:
+                cwd = None
+                if isinstance(raw_uris, str) and raw_uris.strip():
+                    try:
+                        uris = json.loads(raw_uris)
+                    except json.JSONDecodeError:
+                        uris = []
+                    if isinstance(uris, list):
+                        for uri in uris:
+                            decoded = _decode_file_uri(uri)
+                            if decoded:
+                                cwd = decoded
+                                break
+                metas[cid] = {
+                    "cwd": cwd,
+                    "source": source or "",
+                    "parent_id": parent_id or "",
+                    "nesting_depth": int(depth or 0),
+                }
+            has_parents = conn.execute(
+                "select 1 from sqlite_master where type='table' and name='conversation_parents'"
+            ).fetchone()
+            if has_parents:
+                for cid, parent_id in conn.execute("select conversation_id, parent_id from conversation_parents"):
+                    if parent_id:
+                        entry = metas.setdefault(cid, {"cwd": None, "source": "", "parent_id": "", "nesting_depth": 0})
+                        if not entry["parent_id"]:
+                            entry["parent_id"] = parent_id
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    return metas
+
+
+def _agy_archived(data_dir: Path, cid: str) -> bool:
+    pbtxt = data_dir / "annotations" / f"{cid}.pbtxt"
+    if not pbtxt.is_file():
+        return False
+    try:
+        text = pbtxt.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(_AGY_ARCHIVED.search(text))
+
+
+def _agy_session_reason(meta: dict, archived: bool, policy: Policy) -> str | None:
+    if archived:
+        return "archived_session"
+    if meta.get("parent_id") or (meta.get("nesting_depth") or 0) > 0:
+        return "subagent_session"
+    cwd = meta.get("cwd")
+    if temp_cwd(cwd):
+        return "temporary_directory_session"
+    if private_cwd(cwd):
+        return "private_project"
+    if policy.mode == "allowed" and not policy.allows(cwd):
+        return "held_project"
+    return None
+
+
+def _agy_log_path(brain_dir: Path) -> Path | None:
+    logs = brain_dir / ".system_generated" / "logs"
+    full, short = logs / "transcript_full.jsonl", logs / "transcript.jsonl"
+    if full.is_file():
+        return full
+    if short.is_file():
+        return short
+    return None
+
+
+def extract_agy_user_text(raw_content: str) -> tuple[str, bool]:
+    """Strip Antigravity metadata tags and unwrap <USER_REQUEST> blocks."""
+    cleaned = _AGY_STRIP.sub("", raw_content)
+    reqs = _AGY_USER_REQ.findall(cleaned)
+    text = "\n\n".join(m.strip("\n") for m in reqs if m.strip()) if reqs else cleaned.strip("\n")
+    return text, cleaned != raw_content
+
+
+def _agy_user_text(raw_content: str, run: Run) -> str:
+    text, stripped = extract_agy_user_text(raw_content)
+    if stripped:
+        run.stripped["agy_injected_context"] += 1
+    return text
+
+
+def agy_session(path: Path, cid: str, meta: dict, archived: bool, run: Run, policy: Policy):
+    host = "agy"
+    reason = _agy_session_reason(meta, archived, policy)
+    if reason:
+        run.exclude(host, reason)
+        if reason == "held_project" and meta.get("cwd"):
+            run.hold(meta["cwd"])
+        return
+    run.files[host] += 1
+    source = display_path(path)
+    last = None
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for number, raw in enumerate(handle, 1):
+            if not raw.strip():
+                continue
+            try:
+                row = json.loads(raw)
+            except json.JSONDecodeError:
+                run.unreadable[host] += 1
+                continue
+            kind = row.get("type")
+            if kind == "PLANNER_RESPONSE":
+                text = row.get("content")
+                if isinstance(text, str) and text.strip():
+                    last = {"line": number, "step": row.get("step_index", number), "session": cid, "text": text}
+                continue
+            if kind != "USER_INPUT":
+                continue
+            if row.get("source") != "USER_EXPLICIT":
+                run.exclude(host, f"source_{row.get('source') or 'unknown'}")
+                continue
+            raw_content = row.get("content") if isinstance(row.get("content"), str) else ""
+            text = _agy_user_text(raw_content, run)
+            time = parse_time(row.get("created_at"))
+            if not time or not text.strip():
+                run.exclude(host, "empty_or_untimed")
+                continue
+            step_id = row.get("step_index", number)
+            msg_id = f"{cid}:step{step_id}"
+            context = (
+                make_context(
+                    "preceding_message", last["text"], session=cid,
+                    message=f"{cid}:step{last['step']}", source=source, line=last["line"],
+                    redactions=run.redactions,
+                )
+                if last else None
+            )
+            run.add(
+                host=host, session=cid, message=msg_id, time=time, source=source,
+                line=number, kind="message", text=text, context=context,
+                agent_text=last["text"] if last else "",
+            )
+
+
+def agy_sources(gemini_home: Path, run: Run, policy: Policy):
+    seen: set[str] = set()
+    for data_dir in agy_data_dirs(gemini_home):
+        brain = data_dir / "brain"
+        metas = _agy_metadata(data_dir)
+        for brain_dir in sorted(brain.iterdir()):
+            if not brain_dir.is_dir():
+                continue
+            cid = brain_dir.name
+            if cid in seen:
+                continue
+            log_path = _agy_log_path(brain_dir)
+            if not log_path:
+                continue
+            seen.add(cid)
+            agy_session(log_path, cid, metas.get(cid) or {}, _agy_archived(data_dir, cid), run, policy)
+
+
+def agy_project_status(gemini_home: Path, policy: Policy, recorded: set[str], folders: dict):
+    """Populate `folders[display_path(cwd)]` with each Antigravity project's status and session count."""
+    seen: set[str] = set()
+    for data_dir in agy_data_dirs(gemini_home):
+        brain = data_dir / "brain"
+        metas = _agy_metadata(data_dir)
+        for brain_dir in sorted(brain.iterdir()):
+            if not brain_dir.is_dir():
+                continue
+            cid = brain_dir.name
+            if cid in seen:
+                continue
+            logs = brain_dir / ".system_generated" / "logs"
+            full, short = logs / "transcript_full.jsonl", logs / "transcript.jsonl"
+            if not full.is_file() and not short.is_file():
+                continue
+            seen.add(cid)
+            meta = metas.get(cid) or {}
+            if _agy_archived(data_dir, cid) or meta.get("parent_id") or (meta.get("nesting_depth") or 0) > 0:
+                continue
+            cwd = meta.get("cwd")
+            if not isinstance(cwd, str) or not cwd or temp_cwd(cwd):
+                continue
+            status = folder_status(cwd, policy)
+            entry = folders.setdefault(display_path(Path(cwd)), {"status": status, "sessions": 0, "recorded_before": False})
+            entry["sessions"] += 1
+            if display_path(full) in recorded or display_path(short) in recorded:
+                entry["recorded_before"] = True
+
+
 # --- Record files ----------------------------------------------------------
 
 def load_record(directory: Path) -> tuple[set, set, int]:
@@ -1094,6 +1326,8 @@ def append(args) -> dict:
         claude_sources(args.claude_projects, run, policy)
     if not args.no_codex:
         codex_sources(args.codex_sessions, None if args.codex_state == Path("none") else args.codex_state, run, policy)
+    if not args.no_agy:
+        agy_sources(args.gemini_home, run, policy)
     run.entries.sort(key=lambda e: (e["time"], e["host"], e["source"], e["line"]))
     added, by_month = [], collections.defaultdict(list)
     skipped = collections.Counter()
@@ -1191,6 +1425,7 @@ def list_projects(args) -> dict:
     folders: dict[str, dict] = {}
     claude_project_status(args.claude_projects, policy, recorded, folders)
     codex_project_status(args.codex_sessions, archived, policy, recorded, folders)
+    agy_project_status(args.gemini_home, policy, recorded, folders)
     result = {}
     for key, info in sorted(folders.items()):
         status = info["status"]
@@ -1259,6 +1494,8 @@ def _models(path: Path) -> list[tuple[int, str]]:
                     model = (row.get("message") or {}).get("model")
                 elif row.get("type") == "turn_context":
                     model = (row.get("payload") or {}).get("model")
+                elif row.get("type") == "PLANNER_RESPONSE":
+                    model = row.get("model")
                 else:
                     continue
                 if isinstance(model, str) and model and not model.startswith("<"):
@@ -1280,30 +1517,34 @@ def model_at(source: str, line: int, cache: dict, *, codex: bool) -> str:
     return found[0] if found else "unknown"
 
 
-def _add_source_args(sub: argparse.ArgumentParser, claude_dir: Path, codex_dir: Path) -> None:
+def _add_source_args(sub: argparse.ArgumentParser, claude_dir: Path, codex_dir: Path, gemini_dir: Path) -> None:
     sub.add_argument("--claude-projects", type=Path, default=claude_dir / "projects",
                      help="Claude Code transcripts (default: projects/ in $CLAUDE_CONFIG_DIR, else ~/.claude)")
     sub.add_argument("--codex-sessions", type=Path, default=codex_dir / "sessions",
                      help="Codex transcripts (default: sessions/ in $CODEX_HOME, else ~/.codex)")
     sub.add_argument("--codex-state", type=Path, default=codex_dir / "state_5.sqlite",
                      help="Codex state database for archive flags; 'none' to skip")
+    sub.add_argument("--gemini-home", type=Path, default=gemini_dir,
+                     help="Antigravity surface root (default: $GEMINI_HOME, else ~/.gemini)")
 
 
 def parser() -> argparse.ArgumentParser:
     # Each host's own setting for its directory, else its default under the home directory.
     claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
     codex_dir = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
+    gemini_dir = Path(os.environ.get("GEMINI_HOME") or HOME / ".gemini")
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--root", type=Path, default=ROOT, help="Mnemorph repository root")
     commands = result.add_subparsers(dest="command", required=True)
     add = commands.add_parser("append", help="append new human-typed messages; prints counts only")
-    _add_source_args(add, claude_dir, codex_dir)
+    _add_source_args(add, claude_dir, codex_dir, gemini_dir)
     add.add_argument("--no-claude", action="store_true")
     add.add_argument("--no-codex", action="store_true")
+    add.add_argument("--no-agy", action="store_true")
     add.add_argument("--dry-run", action="store_true", help="report what would be added without writing")
     commands.add_parser("check", help="validate record files and scan them for unredacted credentials")
     listing = commands.add_parser("projects", help="list project folders seen in transcripts, with recording status")
-    _add_source_args(listing, claude_dir, codex_dir)
+    _add_source_args(listing, claude_dir, codex_dir, gemini_dir)
     allowing = commands.add_parser(
         "allow", help='add folders to the recording allowlist in src/record/projects.json, or --all to record everything')
     allowing.add_argument("paths", nargs="*", help="folders to allow (may use ~ for the home directory)")
