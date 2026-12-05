@@ -9,6 +9,8 @@
     "integrations/skills/*.md",
     "integrations/codex/skills/**/*.md",
     "integrations/claude/skills/**/*.md",
+    "integrations/antigravity/rules/*.md",
+    "integrations/antigravity/skills/**/*.md",
     "memory-template/**/*.md",
     "src/core/taste/guard/charter.md"
   ],
@@ -23,7 +25,7 @@
     }
   ],
   "files": {
-    "integrations/README.md": 6374,
+    "integrations/README.md": 8200,
     "src/core/__entry__.md": 5875,
     "src/core/learn/coordination.md": 6100,
     "src/core/learn/learn.md": 10500,
@@ -39,6 +41,6 @@
     "src/core/taste/guard/charter.md": 7819,
     "src/core/taste/taste.md": 6641,
     "src/core/taste/theory.md": 7000,
-    "tools/README.md": 7020
+    "tools/README.md": 7200
   }
 }

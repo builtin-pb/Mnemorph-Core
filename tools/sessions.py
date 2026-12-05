@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Show where sessions' effort went, for reflection on faster routes.
 
-`rank` lists Claude Code and Codex sessions active since a time, most effort
+`rank` lists Claude Code, Codex and Antigravity sessions active since a time, most effort
 first, counting only work since that time: active minutes (gaps over ten minutes
 count as idle), tool calls, failed calls, repeated identical calls, signs of
 silent waste (nudges: a short user message after twenty idle minutes; polls:
@@ -51,6 +51,10 @@ def claude_home() -> Path:
 
 def codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def gemini_home() -> Path:
+    return Path(os.environ.get("GEMINI_HOME") or Path.home() / ".gemini")
 
 
 def archived_codex() -> set[str]:
@@ -269,6 +273,115 @@ def codex(path: Path, archived: set[str] | None = None) -> Session:
     return s
 
 
+# --- Antigravity ------------------------------------------------------------
+
+_AGY_CMD_FAIL = re.compile(r"^Command exited with code [1-9]", re.M)
+
+
+def _agy_arg(value):
+    if isinstance(value, str) and len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
+def _agy_call(tc: dict) -> str:
+    name = tc.get("name") or "tool"
+    args = tc.get("args") or {}
+    if not isinstance(args, dict):
+        return f"{name}: {args}"
+    picked = None
+    for key in ("CommandLine", "Path", "Prompt", "Role", "query", "Action"):
+        if key in args and args[key] not in (None, ""):
+            picked = _agy_arg(args[key])
+            break
+    if picked is None:
+        picked = json.dumps({k: _agy_arg(v) for k, v in args.items()}, ensure_ascii=False)
+    daemon = _agy_arg(args.get("IsDaemon"))
+    bg = " [bg]" if daemon is True or (isinstance(daemon, str) and daemon.lower() == "true") else ""
+    return f"{name}{bg}: {picked}"
+
+
+def agy(path: Path, meta: dict | None = None, archived: bool = False) -> Session:
+    cid = path.parents[2].name if len(path.parents) >= 3 and path.parents[1].name == ".system_generated" else path.stem
+    s = Session("agy", cid, path)
+    meta = meta or {}
+    s.cwd = meta.get("cwd") or ""
+    if archived:
+        s.skip = "archived"
+    elif meta.get("parent_id") or (meta.get("nesting_depth") or 0) > 0:
+        s.skip = "subagent"
+    elif (s.cwd + "/").startswith(TEMP_PREFIXES):
+        s.skip = "temporary directory"
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            t = when(r.get("created_at"))
+            kind = r.get("type")
+            if kind == "USER_INPUT" and r.get("source") == "USER_EXPLICIT":
+                raw = r.get("content") if isinstance(r.get("content"), str) else ""
+                text, _ = record.extract_agy_user_text(raw)
+                if text.strip():
+                    s.add(t, "user", text)
+            elif kind == "PLANNER_RESPONSE":
+                if r.get("model"):
+                    s.model = r["model"]
+                tok = sum(int(r.get(k) or 0) for k in ("input_tokens", "cache_read_tokens", "output_tokens"))
+                if t and tok:
+                    s.marks.append((t, tok))
+                for tc in r.get("tool_calls") or []:
+                    if isinstance(tc, dict):
+                        s.add(t, "call", _agy_call(tc))
+                content = r.get("content")
+                if isinstance(content, str) and content.strip():
+                    s.add(t, "say", content)
+            elif kind == "GENERIC":
+                if r.get("error"):
+                    s.add(t, "fail", str(r["error"]))
+                elif isinstance(r.get("content"), str) and _AGY_CMD_FAIL.search(r["content"]):
+                    s.add(t, "fail", r["content"][:4000])
+    return s
+
+
+def _agy_transcript_path(brain_dir: Path) -> Path | None:
+    logs = brain_dir / ".system_generated" / "logs"
+    short, full = logs / "transcript.jsonl", logs / "transcript_full.jsonl"
+    if short.is_file():
+        return short
+    if full.is_file():
+        return full
+    return None
+
+
+def agy_sessions(since: datetime) -> list[Session]:
+    loaded: dict[str, tuple[Session, str]] = {}
+    for data_dir in record.agy_data_dirs(gemini_home()):
+        metas = record._agy_metadata(data_dir)
+        for brain_dir in sorted((data_dir / "brain").iterdir()):
+            if not brain_dir.is_dir():
+                continue
+            cid = brain_dir.name
+            if cid in loaded:
+                continue
+            path = _agy_transcript_path(brain_dir)
+            if not path or datetime.fromtimestamp(path.stat().st_mtime, timezone.utc) < since:
+                continue
+            meta = metas.get(cid) or {}
+            sess = agy(path, meta=meta, archived=record._agy_archived(data_dir, cid))
+            loaded[cid] = (sess, meta.get("parent_id") or "")
+    attached: set[str] = set()
+    for cid, (sess, parent_id) in loaded.items():
+        if parent_id and parent_id in loaded:
+            loaded[parent_id][0].children.append(sess)
+            attached.add(cid)
+    return [sess for cid, (sess, _) in loaded.items() if cid not in attached]
+
+
 # --- Commands ---------------------------------------------------------------
 
 def recent(root: Path, pattern: str, since: datetime):
@@ -284,6 +397,7 @@ def rank(args) -> int:
     found = [claude_with_subagents(p) for p in recent(claude_home() / "projects", "*/*.jsonl", since)]
     archived = archived_codex()
     found += [codex(p, archived) for p in recent(codex_home() / "sessions", "**/rollout-*.jsonl", since)]
+    found += agy_sessions(since)
     instances: dict = {}
     for s in found:
         other = instance_of(s.cwd, instances)
@@ -323,6 +437,7 @@ def failures(args) -> int:
     found = [claude_with_subagents(p) for p in recent(claude_home() / "projects", "*/*.jsonl", since)]
     archived = archived_codex()
     found += [codex(p, archived) for p in recent(codex_home() / "sessions", "**/rollout-*.jsonl", since)]
+    found += agy_sessions(since)
     instances: dict = {}
     sessions, counts, in_subagents, example = collections.defaultdict(set), collections.Counter(), collections.Counter(), {}
     for s in found:
@@ -349,12 +464,32 @@ def find(sid: str) -> Session:
         return claude_with_subagents(path)
     for path in sorted((codex_home() / "sessions").glob(f"**/rollout-*{sid}*.jsonl")):
         return codex(path)
+    for data_dir in record.agy_data_dirs(gemini_home()):
+        for brain_dir in sorted((data_dir / "brain").glob(f"{sid}*")):
+            if not brain_dir.is_dir():
+                continue
+            tpath = _agy_transcript_path(brain_dir)
+            if not tpath:
+                continue
+            cid = brain_dir.name
+            metas = record._agy_metadata(data_dir)
+            s = agy(tpath, meta=metas.get(cid), archived=record._agy_archived(data_dir, cid))
+            for child_cid, child_meta in metas.items():
+                if child_meta.get("parent_id") == cid:
+                    cpath = _agy_transcript_path(data_dir / "brain" / child_cid)
+                    if cpath:
+                        s.children.append(agy(cpath, meta=child_meta, archived=record._agy_archived(data_dir, child_cid)))
+            return s
     path = Path(sid)
     if path.is_file():
         with path.open(encoding="utf-8", errors="replace") as handle:
             first = handle.readline()
-        return codex(path) if '"session_meta"' in first else claude_with_subagents(path)
-    sys.exit(f"no Claude Code or Codex session matches {sid}")
+        if '"session_meta"' in first:
+            return codex(path)
+        if '"step_index"' in first:
+            return agy(path)
+        return claude_with_subagents(path)
+    sys.exit(f"no Claude Code, Codex or Antigravity session matches {sid}")
 
 
 def timeline(args) -> int:

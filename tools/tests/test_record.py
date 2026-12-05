@@ -116,6 +116,7 @@ class RecordTests(unittest.TestCase):
         self.codex = self.base / "codex" / "sessions"
         self.archived = self.base / "codex" / "archived_sessions"
         self.state = self.base / "codex" / "state.sqlite"
+        self.gemini = self.base / "gemini"
         # A real, unmarked directory for the fixtures' default cwd.
         self.project = self.base / "u" / "project"
         self.project.mkdir(parents=True)
@@ -266,7 +267,7 @@ class RecordTests(unittest.TestCase):
 
     def append(self):
         code, out = self.run_tool("append", "--claude-projects", str(self.claude), "--codex-sessions", str(self.codex),
-                                  "--codex-state", str(self.state))
+                                  "--codex-state", str(self.state), "--gemini-home", str(self.gemini))
         self.assertEqual(code, 0)
         return json.loads(out), out
 
@@ -421,7 +422,8 @@ class RecordTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = record.main(["--root", str(self.root), "append", "--claude-projects", str(self.claude),
-                                "--codex-sessions", str(self.codex), "--codex-state", str(self.state)])
+                                "--codex-sessions", str(self.codex), "--codex-state", str(self.state),
+                                "--gemini-home", str(self.gemini)])
         self.assertEqual(code, 2)
         self.assertEqual(out.getvalue(), "")
         self.assertIn("projects.json", err.getvalue())
@@ -432,7 +434,8 @@ class RecordTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = record.main(["--root", str(self.root), "append", "--claude-projects", str(self.claude),
-                                "--codex-sessions", str(self.codex), "--codex-state", str(self.state)])
+                                "--codex-sessions", str(self.codex), "--codex-state", str(self.state),
+                                "--gemini-home", str(self.gemini)])
         self.assertEqual(code, 2)
         self.assertIn("allowed", err.getvalue())
         self.assertEqual(list((self.root / "src" / "record").glob("*.jsonl")), [])
@@ -444,7 +447,7 @@ class RecordTests(unittest.TestCase):
               [claude_user("hobby1", "2026-09-25T09:00:00.000Z", "hobby project work", cwd=str(hobby))])
         self.write_policy({"record": "allowed", "allowed": [str(hobby)]})
         code, out = self.run_tool("projects", "--claude-projects", str(self.claude), "--codex-sessions", str(self.codex),
-                                  "--codex-state", str(self.state))
+                                  "--codex-state", str(self.state), "--gemini-home", str(self.gemini))
         self.assertEqual(code, 0)
         listing = json.loads(out)
         self.assertEqual(listing[record.display_path(hobby)], {"status": "allowed", "sessions": 1})
@@ -467,7 +470,7 @@ class RecordTests(unittest.TestCase):
         other.mkdir(parents=True)
         self.write_policy({"record": "allowed", "allowed": [str(other)]})
         code, out = self.run_tool("projects", "--claude-projects", str(self.claude), "--codex-sessions", str(self.codex),
-                                  "--codex-state", str(self.state))
+                                  "--codex-state", str(self.state), "--gemini-home", str(self.gemini))
         self.assertEqual(code, 0)
         listing = json.loads(out)
         self.assertEqual(listing[record.display_path(folder)]["status"], "recorded-before-policy")
@@ -477,7 +480,8 @@ class RecordTests(unittest.TestCase):
         code, out = self.run_tool("allow", str(under_home), str(self.private), str(self.private))
         self.assertEqual(code, 0)
         data = json.loads(out)
-        self.assertEqual(data, {"record": "allowed", "allowed": ["~/code/hobby-allow-test", str(self.private)]})
+        expected_private = record.display_path(self.private)
+        self.assertEqual(data, {"record": "allowed", "allowed": ["~/code/hobby-allow-test", expected_private]})
         written = json.loads((self.root / "src" / "record" / "projects.json").read_text(encoding="utf-8"))
         self.assertEqual(written, data)
 
@@ -485,7 +489,7 @@ class RecordTests(unittest.TestCase):
         self.write_policy({"record": "allowed", "allowed": ["~/code/hobby-allow-test"]})
         code, out = self.run_tool("allow", "~/code/hobby-allow-test", str(self.private))
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["allowed"], ["~/code/hobby-allow-test", str(self.private)])
+        self.assertEqual(json.loads(out)["allowed"], ["~/code/hobby-allow-test", record.display_path(self.private)])
 
     def test_allow_all_sets_record_to_all(self):
         self.write_policy({"record": "allowed", "allowed": ["~/code/hobby-allow-test"]})
@@ -626,7 +630,8 @@ class RecordTests(unittest.TestCase):
             "id": "codex:o1", "reason": "Reviewed message", "text_sha256": "0" * 64,
         }])
         code, out = self.run_tool("append", "--claude-projects", str(self.claude),
-                                  "--codex-sessions", str(self.codex), "--codex-state", str(self.state))
+                                  "--codex-sessions", str(self.codex), "--codex-state", str(self.state),
+                                  "--gemini-home", str(self.gemini))
         self.assertNotEqual(code, 0)
         self.assertEqual(before, {p: p.read_bytes() for p in before})
 
@@ -637,7 +642,8 @@ class RecordTests(unittest.TestCase):
             with self.subTest(entries=entries):
                 self.write_source_exclusions(entries)
                 code, _ = self.run_tool("append", "--claude-projects", str(self.claude),
-                                        "--codex-sessions", str(self.codex), "--codex-state", str(self.state))
+                                        "--codex-sessions", str(self.codex), "--codex-state", str(self.state),
+                                        "--gemini-home", str(self.gemini))
                 self.assertNotEqual(code, 0)
                 self.assertFalse(list((self.root / "src" / "record").glob("*.jsonl")))
 
@@ -686,13 +692,132 @@ class RecordTests(unittest.TestCase):
             self.assertEqual(record.redact(text), text)
 
     def test_default_sources_follow_the_hosts_directories(self):
-        with mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(self.base / "c"), "CODEX_HOME": str(self.base / "x")}):
+        with mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(self.base / "c"),
+                                            "CODEX_HOME": str(self.base / "x"),
+                                            "GEMINI_HOME": str(self.base / "g")}):
             args = record.parser().parse_args(["append"])
-        self.assertEqual((args.claude_projects, args.codex_sessions, args.codex_state),
-                         (self.base / "c" / "projects", self.base / "x" / "sessions", self.base / "x" / "state_5.sqlite"))
-        with mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": "", "CODEX_HOME": ""}):
+        self.assertEqual((args.claude_projects, args.codex_sessions, args.codex_state, args.gemini_home),
+                         (self.base / "c" / "projects", self.base / "x" / "sessions",
+                          self.base / "x" / "state_5.sqlite", self.base / "g"))
+        with mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": "", "CODEX_HOME": "", "GEMINI_HOME": ""}):
             args = record.parser().parse_args(["append"])
         self.assertEqual(args.claude_projects, Path.home() / ".claude" / "projects")
+        self.assertEqual(args.gemini_home, Path.home() / ".gemini")
+
+    def _write_agy_db(self, data_dir, rows, parents=()):
+        db = data_dir / "conversation_summaries.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "create table conversation_summaries ("
+            "conversation_id text primary key, workspace_uris text, source text, "
+            "parent_conversation_id text, nesting_depth integer)"
+        )
+        conn.executemany("insert into conversation_summaries values (?, ?, ?, ?, ?)", rows)
+        if parents:
+            conn.execute("create table conversation_parents (conversation_id text primary key, parent_id text)")
+            conn.executemany("insert into conversation_parents values (?, ?)", parents)
+        conn.commit()
+        conn.close()
+
+    def test_antigravity_multi_surface_append_privacy_and_model_at(self):
+        cjk_dir = self.base / "u" / "中文项目"
+        cjk_dir.mkdir(parents=True)
+        cjk_uri = cjk_dir.as_uri()
+        proj_uri = self.project.as_uri()
+        priv_uri = (self.private / "sub").as_uri()
+
+        cli_dir = self.gemini / "antigravity-cli"
+        app_dir = self.gemini / "antigravity"
+        self._write_agy_db(cli_dir, [
+            ("agy-main", json.dumps([cjk_uri]), "", "", 0),
+            ("agy-sub", json.dumps([cjk_uri]), "", "agy-main", 1),
+            ("agy-arch", json.dumps([proj_uri]), "", "", 0),
+        ])
+        self._write_agy_db(app_dir, [
+            ("agy-app", json.dumps([proj_uri]), "", "", 0),
+            ("agy-priv", json.dumps([priv_uri]), "", "", 0),
+        ])
+
+        main_logs = cli_dir / "brain" / "agy-main" / ".system_generated" / "logs"
+        jsonl(main_logs / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "created_at": "2026-11-28T10:00:00Z", "content": "<USER_REQUEST>\ntruncated short\n</USER_REQUEST>"},
+        ])
+        jsonl(main_logs / "transcript_full.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "created_at": "2026-11-28T10:00:00Z",
+             "content": "<USER_REQUEST>\nCheck the CJK workspace\n</USER_REQUEST>\n"
+                        "<ADDITIONAL_METADATA>local time</ADDITIONAL_METADATA>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "created_at": "2026-11-28T10:00:05Z", "model": "gemini-4-neon-high",
+             "content": "Sure, share your token: " + GH},
+            {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "created_at": "2026-11-28T10:01:00Z",
+             "content": "<USER_REQUEST>\nUse key " + SK + "\n</USER_REQUEST>\n"
+                        "<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>"},
+            {"step_index": 3, "source": "SYSTEM", "type": "USER_INPUT",
+             "created_at": "2026-11-28T10:01:10Z", "content": "<SYSTEM_MESSAGE>ignored</SYSTEM_MESSAGE>"},
+        ])
+        jsonl(cli_dir / "brain" / "agy-sub" / ".system_generated" / "logs" / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "created_at": "2026-11-28T10:02:00Z", "content": "<USER_REQUEST>subagent prompt</USER_REQUEST>"},
+        ])
+        jsonl(cli_dir / "brain" / "agy-arch" / ".system_generated" / "logs" / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "created_at": "2026-11-28T10:03:00Z", "content": "<USER_REQUEST>archived prompt</USER_REQUEST>"},
+        ])
+        (cli_dir / "annotations").mkdir(parents=True, exist_ok=True)
+        (cli_dir / "annotations" / "agy-arch.pbtxt").write_text('title:"Old" archived:true', encoding="utf-8")
+
+        jsonl(app_dir / "brain" / "agy-app" / ".system_generated" / "logs" / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "created_at": "2026-11-28T11:00:00Z", "content": "<USER_REQUEST>\nApp surface task\n</USER_REQUEST>"},
+        ])
+        jsonl(app_dir / "brain" / "agy-priv" / ".system_generated" / "logs" / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "created_at": "2026-11-28T11:01:00Z", "content": "<USER_REQUEST>confidential agy</USER_REQUEST>"},
+        ])
+
+        self.write_policy({"record": "allowed", "allowed": [str(cjk_dir)]})
+        summary, stdout = self.append()
+        rows = self.entries()
+        self.assertIn("agy-main:step0", rows)
+        self.assertIn("agy-main:step2", rows)
+        self.assertEqual(rows["agy-main:step0"]["host"], "agy")
+        self.assertEqual(rows["agy-main:step0"]["text"], "Check the CJK workspace")
+        self.assertEqual(rows["agy-main:step2"]["text"], "Use key [REDACTED:api_key]")
+        self.assertIn("[REDACTED:github_token]", rows["agy-main:step2"]["context"]["excerpt"])
+        self.assertNotIn("agy-sub:step0", rows)
+        self.assertNotIn("agy-arch:step0", rows)
+        self.assertNotIn("agy-app:step0", rows)   # held by projects.json
+        self.assertNotIn("agy-priv:step0", rows)  # .mnemorph-private
+        self.assertNotIn("confidential agy", stdout)
+        self.assertEqual(summary["excluded"]["agy"]["subagent_session"], 1)
+        self.assertEqual(summary["excluded"]["agy"]["archived_session"], 1)
+        self.assertEqual(summary["excluded"]["agy"]["held_project"], 1)
+        self.assertEqual(summary["excluded"]["agy"]["private_project"], 1)
+
+        # model_at finds the PLANNER_RESPONSE model following the user step
+        self.assertEqual(
+            record.model_at(rows["agy-main:step0"]["source"], rows["agy-main:step0"]["line"], {}, codex=False),
+            "gemini-4-neon-high",
+        )
+
+        # projects lists allowed CJK path and held project including AGY app surface
+        code, out = self.run_tool("projects", "--claude-projects", str(self.claude), "--codex-sessions", str(self.codex),
+                                  "--codex-state", str(self.state), "--gemini-home", str(self.gemini))
+        self.assertEqual(code, 0)
+        listing = json.loads(out)
+        self.assertEqual(listing[record.display_path(cjk_dir)], {"status": "allowed", "sessions": 1})
+        self.assertEqual(listing[record.display_path(self.project)]["sessions"], 6)  # 5 prior + agy-app
+
+    def test_decode_file_uri_handles_windows_drive_paths(self):
+        uri = "file:///C:/Users/%E5%BC%A0/proj"
+        with mock.patch.object(record.os, "name", "nt"):
+            self.assertEqual(record._decode_file_uri(uri), "C:/Users/张/proj")
+        with mock.patch.object(record.os, "name", "posix"):
+            self.assertEqual(record._decode_file_uri(uri), "/C:/Users/张/proj")
 
     def test_stance_is_conservative(self):
         cases = {

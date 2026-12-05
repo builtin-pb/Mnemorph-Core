@@ -63,9 +63,10 @@ class SessionsTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         root = Path(self.dir.name)
-        self.claude_home, self.codex_home = root / "claude", root / "codex"
+        self.claude_home, self.codex_home, self.gemini_home = root / "claude", root / "codex", root / "gemini"
         self.env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.claude_home),
-                                                "CODEX_HOME": str(self.codex_home)})
+                                                "CODEX_HOME": str(self.codex_home),
+                                                "GEMINI_HOME": str(self.gemini_home)})
         self.env.start()
         project = self.claude_home / "projects" / "-Users-u-project"
         jsonl(project / "aaaa1111.jsonl", [
@@ -249,6 +250,98 @@ class SessionsTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             with contextlib.redirect_stdout(io.StringIO()):
                 sessions.main(["timeline", "zzzz9999"])
+
+    def test_antigravity_sessions_rank_failures_and_timeline(self):
+        cli_dir = self.gemini_home / "antigravity-cli"
+        app_dir = self.gemini_home / "antigravity"
+        for d, rows in [
+            (cli_dir, [
+                ("agy11111", '["file:///Users/u/project"]', "", "", 0),
+                ("agysub11", '["file:///Users/u/project"]', "", "agy11111", 1),
+                ("agyarch1", '["file:///Users/u/project"]', "", "", 0),
+            ]),
+            (app_dir, [
+                ("agy22222", '["file:///Users/u/project"]', "", "", 0),
+            ]),
+        ]:
+            d.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(d / "conversation_summaries.db")
+            conn.execute(
+                "create table conversation_summaries ("
+                "conversation_id text primary key, workspace_uris text, source text, "
+                "parent_conversation_id text, nesting_depth integer)"
+            )
+            conn.executemany("insert into conversation_summaries values (?, ?, ?, ?, ?)", rows)
+            conn.commit()
+            conn.close()
+
+        jsonl(cli_dir / "brain" / "agy11111" / ".system_generated" / "logs" / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "created_at": "2026-09-26T15:00:00Z", "content": "<USER_REQUEST>\nRun AGY checks\n</USER_REQUEST>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "created_at": "2026-09-26T15:00:05Z", "model": "gemini-4-neon-high",
+             "input_tokens": 1000, "cache_read_tokens": 500, "output_tokens": 200,
+             "tool_calls": [
+                 {"name": "run_command", "args": {"CommandLine": '"pytest -q"', "IsDaemon": True}},
+                 {"name": "read_file", "args": {"Path": '"/Users/u/project/app.py"'}},
+             ],
+             "content": "Checking app.py now."},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC",
+             "created_at": "2026-09-26T15:00:10Z",
+             "error": "Permission denied for read_file(/Users/u/project/app.py)",
+             "content": "Encountered error"},
+        ])
+        jsonl(cli_dir / "brain" / "agysub11" / ".system_generated" / "logs" / "transcript.jsonl", [
+            {"step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "created_at": "2026-09-26T15:01:00Z", "model": "gemini-4-neon-high",
+             "input_tokens": 200, "output_tokens": 50,
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"ls"'}}]},
+            {"step_index": 1, "source": "MODEL", "type": "GENERIC",
+             "created_at": "2026-09-26T15:01:05Z",
+             "content": "Command exited with code 2\nPermission denied for /Users/u/project/secret"},
+        ])
+        jsonl(cli_dir / "brain" / "agyarch1" / ".system_generated" / "logs" / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "created_at": "2026-09-26T15:02:00Z", "content": "<USER_REQUEST>archived</USER_REQUEST>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "created_at": "2026-09-26T15:02:01Z", "model": "gemini-4-neon-high",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"ls"'}}]},
+        ])
+        (cli_dir / "annotations").mkdir(parents=True, exist_ok=True)
+        (cli_dir / "annotations" / "agyarch1.pbtxt").write_text("archived: true", encoding="utf-8")
+
+        jsonl(app_dir / "brain" / "agy22222" / ".system_generated" / "logs" / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "created_at": "2026-09-26T15:05:00Z", "content": "<USER_REQUEST>Check second surface</USER_REQUEST>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "created_at": "2026-09-26T15:05:05Z", "model": "gemini-4-neon-high",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"pytest -q"'}}]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC",
+             "created_at": "2026-09-26T15:05:10Z",
+             "error": "Permission denied for read_file(/Users/u/project/other.py)",
+             "content": "Encountered error"},
+        ])
+
+        row = sessions.find("agy11111").summary()
+        self.assertEqual((row["host"], row["users"], row["calls"], row["failed"], row["subagents"], row["subagent_calls"]),
+                         ("agy", 1, 2, 1, 1, 1))
+        ranked = self.run_main("rank", "--since", "2026-09-26T14:50:00Z", "--min-calls", "1")
+        self.assertIn("agy11111", ranked)
+        self.assertIn("agy22222", ranked)
+        self.assertNotIn("agysub11", ranked)
+        self.assertNotIn("agyarch1", ranked)
+
+        timeline_out = self.run_main("timeline", "agy11111")
+        self.assertIn("run_command [bg]: pytest -q", timeline_out)
+        self.assertIn("FAIL [subagent] Command exited with code 2", timeline_out)
+
+        fail_out = self.run_main("failures", "--since", "2026-09-26T14:50:00Z")
+        self.assertIn("2 sessions    2 failures (0 in subagents)", fail_out)
+        self.assertIn("Permission denied", fail_out)
+
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stdout(io.StringIO()):
+                sessions.main(["timeline", "agyarch1"])
 
 
 if __name__ == "__main__":
