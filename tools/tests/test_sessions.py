@@ -86,8 +86,12 @@ class SessionsTests(unittest.TestCase):
             c_tool("2026-09-26T10:05:00Z", "s1", "Bash", {"command": "ls"}, {"output_tokens": 7}),
         ])
         jsonl(project / "bbbb2222.jsonl", [
-            {**c_user("2026-09-26T11:00:00Z", "replayed task"), "entrypoint": "sdk-cli"},
+            {**c_user("2026-09-26T11:00:00Z", "replayed task"), "entrypoint": "sdk-cli", "turnOrigin": "sdk"},
             c_tool("2026-09-26T11:00:01Z", "r1", "Bash", {"command": "ls"}),
+        ])
+        jsonl(project / "abab7777.jsonl", [  # Remote Control: sdk-cli, but a typed turn
+            {**c_user("2026-09-26T13:00:00Z", "typed on my phone"), "entrypoint": "sdk-cli", "turnOrigin": "human"},
+            c_tool("2026-09-26T13:00:01Z", "rc1", "Bash", {"command": "ls"}),
         ])
         day = self.codex_home / "sessions" / "2026" / "09" / "26"
         jsonl(day / "rollout-2026-09-26T12-00-00-cccc3333-0000-0000-0000-000000000000.jsonl", [
@@ -231,6 +235,7 @@ class SessionsTests(unittest.TestCase):
         self.assertIn("aaaa1111", out)
         self.assertIn("cccc3333", out)
         self.assertNotIn("bbbb2222", out)
+        self.assertIn("abab7777", out)  # Remote Control is the user's, not a replay
         self.assertNotIn("dddd4444", out)
         self.assertLess(out.index("aaaa1111"), out.index("cccc3333"))  # more active minutes first
         everything = self.run_main("rank", "--since", "2000-01-01T00:00:00Z", "--min-calls", "1", "--all")

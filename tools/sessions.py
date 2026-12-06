@@ -147,6 +147,7 @@ def _call(block) -> str:
 def claude(path: Path) -> Session:
     s = Session("claude", path.stem, path)
     usage: dict[str, tuple[datetime, int]] = {}
+    human = False
     with path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
@@ -155,8 +156,11 @@ def claude(path: Path) -> Session:
                 continue
             t = when(r.get("timestamp"))
             s.cwd = s.cwd or r.get("cwd") or ""
-            if str(r.get("entrypoint", "")).startswith("sdk"):
+            if str(r.get("entrypoint", "")).startswith("sdk") and not human:
                 s.skip = "sdk"
+            if r.get("turnOrigin") == "human":  # Remote Control: an sdk entrypoint, typed turns
+                human = True
+                s.skip = "" if s.skip == "sdk" else s.skip
             kind = r.get("type")
             if kind == "user":
                 content = r.get("message", {}).get("content")

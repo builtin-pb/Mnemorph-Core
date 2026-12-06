@@ -484,7 +484,9 @@ def claude_session(path: Path, run: Run, policy: Policy):
     # Judge the session by how it started: agents may later change directory.
     entry_point = next((r["entrypoint"] for _, r in records if isinstance(r.get("entrypoint"), str)), None)
     start_cwd = next((r["cwd"] for _, r in records if isinstance(r.get("cwd"), str)), None)
-    if entry_point and entry_point.startswith("sdk"):
+    # Remote Control sessions also start as `sdk-cli`; their typed turns carry
+    # turnOrigin "human", which `claude -p` runs never do.
+    if entry_point and entry_point.startswith("sdk") and not any(r.get("turnOrigin") == "human" for _, r in records):
         run.exclude(host, "sdk_or_print_session")
         return
     if temp_cwd(start_cwd):
@@ -666,11 +668,13 @@ def claude_sources(projects: Path, run: Run, policy: Policy):
 def _claude_head(path: Path) -> tuple[str | None, str | None]:
     """(entrypoint, cwd) from a session's earliest records, stopping as soon as
     both are known. Cheaper than a full parse; used by the `projects` listing,
-    which only needs to place each session in a folder, not read its content."""
+    which only needs to place each session in a folder, not read its content.
+    An `sdk` entrypoint is reported as "remote-control" once a turn shows
+    turnOrigin "human", as claude_session decides."""
     entry_point = cwd = None
     with path.open(encoding="utf-8", errors="replace") as handle:
-        for raw in handle:
-            if entry_point is not None and cwd is not None:
+        for number, raw in enumerate(handle):
+            if entry_point is not None and cwd is not None and (not entry_point.startswith("sdk") or number > 300):
                 break
             try:
                 record = json.loads(raw)
@@ -680,6 +684,8 @@ def _claude_head(path: Path) -> tuple[str | None, str | None]:
                 entry_point = record["entrypoint"]
             if cwd is None and isinstance(record.get("cwd"), str):
                 cwd = record["cwd"]
+            if entry_point and entry_point.startswith("sdk") and record.get("turnOrigin") == "human":
+                entry_point = "remote-control"
     return entry_point, cwd
 
 

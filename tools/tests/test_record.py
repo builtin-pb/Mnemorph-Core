@@ -169,7 +169,11 @@ class RecordTests(unittest.TestCase):
         # A resumed copy of a message in another file keeps its uuid: recorded once.
         jsonl(project / "s1-copy.jsonl", [claude_user("u1", "2026-09-24T20:00:00.000Z", "Please restructure the memory folders")])
         jsonl(project / "s1" / "subagents" / "agent-a.jsonl", [claude_user("sa", "2026-09-24T20:00:00.000Z", "delegate prompt")])
-        jsonl(project / "sdk.jsonl", [claude_user("k1", "2026-09-24T21:00:00.000Z", "claude -p prompt", entrypoint="sdk-cli")])
+        jsonl(project / "sdk.jsonl", [claude_user("k1", "2026-09-24T21:00:00.000Z", "claude -p prompt", entrypoint="sdk-cli",
+                                                  turnOrigin="sdk")])
+        # Remote Control starts as sdk-cli too, but its typed turns carry turnOrigin "human".
+        jsonl(project / "rc.jsonl", [claude_user("rc1", "2026-09-24T21:05:00.000Z", "typed on my phone", entrypoint="sdk-cli",
+                                                 turnOrigin="human")])
         jsonl(self.claude / "-private-tmp-eval" / "e.jsonl",
               [claude_user("e1", "2026-09-24T21:00:00.000Z", "eval prompt", cwd="/private/tmp/eval")])
         # A session under a folder holding .mnemorph-private (and one under that folder itself).
@@ -295,6 +299,7 @@ class RecordTests(unittest.TestCase):
         for message in ("u2", "u3", "u4", "u5", "u6", "u7", "u10", "u11", "q2", "q3", "sa", "k1", "e1", "t1"):
             self.assertNotIn(message, rows, message)
         self.assertEqual(rows["c1"]["text"], "Can you check my taxes?\n")
+        self.assertEqual(rows["rc1"]["text"], "typed on my phone")
         self.assertEqual((rows["c5"]["kind"], rows["c5"]["text"]), ("question_reply", "Done"))
         self.assertEqual(rows["c5"]["context"]["excerpt"], "Did you finish the login?")
         self.assertEqual((rows["c6"]["kind"], rows["c6"]["text"]), ("annotation", "What does this mean"))
@@ -394,9 +399,9 @@ class RecordTests(unittest.TestCase):
         self.assertNotIn("u1", rows)
         self.assertNotIn("c1", rows)
         key = record.display_path(self.project)
-        self.assertEqual(summary["excluded"]["claude"]["held_project"], 2)   # s1.jsonl, s1-copy.jsonl
+        self.assertEqual(summary["excluded"]["claude"]["held_project"], 3)   # s1.jsonl, s1-copy.jsonl, rc.jsonl
         self.assertEqual(summary["excluded"]["codex"]["held_project"], 3)    # 01a0-main, 01a0-fork, 01a0-oct
-        self.assertEqual(summary["held_projects"][key], 5)
+        self.assertEqual(summary["held_projects"][key], 6)
         self.assertNotIn("hobby project work", stdout)
         self.assertNotIn("hobby codex message", stdout)
         # .mnemorph-private still wins over "held", in every mode.
@@ -448,7 +453,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(code, 0)
         listing = json.loads(out)
         self.assertEqual(listing[record.display_path(hobby)], {"status": "allowed", "sessions": 1})
-        self.assertEqual(listing[record.display_path(self.project)], {"status": "held", "sessions": 5})
+        self.assertEqual(listing[record.display_path(self.project)], {"status": "held", "sessions": 6})  # rc.jsonl included
         self.assertEqual(listing[record.display_path(self.private)], {"status": "private", "sessions": 1})
         self.assertEqual(listing[record.display_path(self.private / "sub")], {"status": "private", "sessions": 2})
         self.assertEqual(listing[record.display_path(self.missing)], {"status": "private", "sessions": 2})
