@@ -7,10 +7,12 @@
   automated use of /search, and the RSS feed holds only recent papers.
 - eprint_paper reads one paper's page: affiliations, publication info,
   keywords, history, license and BibTeX.
-- eprint_read returns the text of a paper's PDF from a copy the user saved.
-  ePrint serves PDFs only to web browsers (a Cloudflare check turns scripts
-  away) and its robots.txt disallows automated PDF downloads, so the server
-  never downloads PDFs itself.
+- eprint_read returns the text of a paper's PDF. ePrint serves PDFs only to
+  web browsers (a Cloudflare check turns scripts away) and its robots.txt
+  disallows automated PDF downloads, so the server never fetches them from
+  ePrint: it reads a copy the user saved or, failing that, fetches that one
+  paper from Open Cryptology (opencryptology.org), an unofficial mirror whose
+  robots.txt welcomes agents that fetch individual papers.
 
 Standard library only (Python 3.9+); pdftotext from poppler extracts PDF text
 when installed. Speaks MCP over stdio (newline-delimited JSON-RPC 2.0).
@@ -26,6 +28,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -34,11 +37,13 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 BASE = "https://eprint.iacr.org"
+MIRROR = "https://opencryptology.org"
 UA = "eprint-mcp/%s (Cryptology ePrint reader for AI assistants)" % VERSION
 TIMEOUT = 60
 STATE_DIR = os.path.expanduser(os.environ.get("EPRINT_MCP_STATE", "~/.local/state/eprint-mcp"))
+DOWNLOADS_DIR = os.path.expanduser("~/Downloads")
 SYNC_EVERY = dt.timedelta(hours=24)      # ePrint asks harvesters to refresh at most daily
 SYNC_RETRY_AFTER = 600                   # seconds before retrying a failed background sync
 OAI_PAUSE = 1.0                          # seconds between OAI-PMH pages
@@ -470,8 +475,107 @@ def fmt_dates(submitted, updated):
     return "posted %s" % s + (", revised %s" % u if u and u != s else "")
 
 
+MIRROR_PER_PAGE = 20  # results per call of the mirror's /api/search and /api/fulltext
+
+
+def mirror_json(path, params):
+    url = "%s%s?%s" % (MIRROR, path, urllib.parse.urlencode(params))
+    try:
+        status, _, body = http_get(url)
+    except ToolError as e:
+        raise ToolError("Full-text search needs the Open Cryptology mirror, which could not be reached (%s). If this "
+                        "network blocks opencryptology.org, search without full_text." % e)
+    try:
+        data = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise ToolError("The Open Cryptology mirror answered HTTP %s without JSON." % status)
+    if status != 200 or data.get("error"):
+        raise ToolError("The Open Cryptology mirror refused the search (HTTP %s): %s" % (
+            status, data.get("message") or data.get("error")))
+    return data
+
+
+def full_text_search(args, query):
+    """eprint_search with full_text: the mirror's ranked search, or its page-by-page text search."""
+    paper = paper_id(args["paper"]) if args.get("paper") else None
+    sort = args.get("sort") or "relevance"
+    year_from, year_to = args.get("year_from"), args.get("year_to")
+    other = [k for k in ("author", "category", "since") if args.get(k)]
+    if other:
+        raise ToolError("full_text cannot filter by %s; it takes query, paper, year_from, year_to and sort." % ", ".join(other))
+    if sort not in ("relevance", "newest"):
+        raise ToolError("With full_text, sort must be 'relevance' or 'newest'.")
+    if not query:
+        raise ToolError("full_text needs a query: words, \"phrases\" or prefix*.")
+    pages = sort == "newest" or paper
+    if (year_from or year_to) and not pages:
+        raise ToolError("With full_text, year_from and year_to need sort='newest' or paper.")
+    offset = max(0, int(args.get("offset", 0)))
+    if not pages:
+        data = mirror_json("/api/search", {"q": query, "sort": "relevance", "page": offset // MIRROR_PER_PAGE + 1})
+        results = data.get("results") or []
+        start = ((data.get("page") or 1) - 1) * MIRROR_PER_PAGE
+        total = data.get("total") or 0
+        parts = ["ePrint full-text search: %s — %d paper%s ranked by title, authors, abstract and PDF text, showing %s." % (
+            query, total, "" if total == 1 else "s",
+            "%d–%d" % (start + 1, start + len(results)) if results else "none")]
+        if data.get("total_all_terms") is not None and data["total_all_terms"] < total:
+            parts.append("%d contain every word in title, authors or abstract; the others match some words, the PDF "
+                         "text or, for queries of four or more words, the meaning." % data["total_all_terms"])
+        for i, r in enumerate(results, start + 1):
+            lines = ["%d. %s · %s%s" % (i, r.get("id"), squash(r.get("title")), " [withdrawn]" if r.get("withdrawn") else ""),
+                     "   %s · %s · posted %s" % (fmt_authors("; ".join(r.get("authors") or [])),
+                                                r.get("category") or "no category", day(r.get("submitted")))]
+            best = r.get("best_page")
+            if best:
+                lines.append("   PDF page %s: %s" % (best.get("page"), squash(best.get("snippet"))))
+            elif r.get("snippet"):
+                lines.append("   " + squash(r["snippet"]))
+            parts.append("\n".join(lines))
+        if data.get("next"):
+            parts.append("More: offset=%d." % (start + MIRROR_PER_PAGE))
+    else:
+        q = query + (" id:%s" % paper if paper else "")
+        if year_from or year_to:
+            q += " year:%d..%d" % (int(year_from or 1996), int(year_to or utcnow().year))
+        params = {"q": q}
+        if offset:
+            params["cursor"] = offset
+        data = mirror_json("/api/fulltext", params)
+        results = data.get("results") or []
+        total = data.get("total") or 0
+        parts = ["ePrint full-text pages: %s — %s%d PDF page%s contain every word, newest papers first; showing %d." % (
+            q, "at least " if data.get("total_is_lower_bound") else "", total, "" if total == 1 else "s", len(results))]
+        groups = []
+        for r in results:
+            if not groups or groups[-1][0].get("id") != r.get("id"):
+                groups.append((r, []))
+            groups[-1][1].append(r)
+        for i, (r, hits) in enumerate(groups, 1):
+            lines = ["%d. %s · %s%s" % (i, r.get("id"), squash(r.get("title") or "(title unknown)"),
+                                        " [withdrawn]" if r.get("withdrawn") else ""),
+                     "   " + fmt_authors("; ".join(r.get("authors") or []))]
+            lines += ["   PDF page %s: %s" % (h.get("page"), squash(h.get("snippet"))) for h in hits]
+            parts.append("\n".join(lines))
+        cursor = urllib.parse.parse_qs(urllib.parse.urlparse(data.get("next") or "").query).get("cursor")
+        if cursor:
+            parts.append("More: offset=%s." % cursor[0])
+    if not results:
+        parts.append("Nothing matched. Try fewer words or a prefix like obfuscat*%s." % (
+            ", or sort='relevance', which also ranks papers with some of the words" if pages else ""))
+    parts.append("Source: the Open Cryptology mirror (unofficial); its text is machine-generated from each PDF. Read a "
+                 "page with eprint_read(paper, pages='N'); cite the ePrint entry, https://eprint.iacr.org/<id>.")
+    return clip("\n\n".join(parts), int(args.get("max_chars", DEFAULT_MAX_CHARS)))
+
+
 def tool_eprint_search(args):
     query = (args.get("query") or "").strip()
+    if args.get("full_text"):
+        return full_text_search(args, query)
+    if args.get("paper"):
+        raise ToolError("paper works with full_text, to find pages inside one paper.")
     author = (args.get("author") or "").strip()
     category = resolve_category(args.get("category"))
     since = (args.get("since") or "").strip()
@@ -706,6 +810,21 @@ def cached_pdf(pid):
     return os.path.join(STATE_DIR, "pdf", pid.replace("/", "-") + ".pdf")
 
 
+def install_pdf(pid, write):
+    """Atomically put a PDF into the cache under the paper's id; write(path) fills a temporary file."""
+    dst = cached_pdf(pid)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=os.path.dirname(dst))
+    os.close(fd)
+    try:
+        write(temporary)
+        os.replace(temporary, dst)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return dst
+
+
 def adopt_pdf(pid, file):
     """Copy a PDF the user saved into the cache under the paper's id, keeping its modification time."""
     src = os.path.abspath(os.path.expanduser(file))
@@ -714,33 +833,69 @@ def adopt_pdf(pid, file):
     with open(src, "rb") as f:
         if f.read(5) != b"%PDF-":
             raise ToolError("%s is not a PDF." % src)
-    dst = cached_pdf(pid)
-    if src != dst:
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(src, dst + ".tmp")
-        os.replace(dst + ".tmp", dst)
-    return dst
+    if src == cached_pdf(pid):
+        return src
+    return install_pdf(pid, lambda tmp: shutil.copy2(src, tmp))
+
+
+def fetch_mirror_pdf(pid):
+    """Cache Open Cryptology's copy of one paper. Return (path, note), or (None, why it failed).
+
+    The copy's modification time is set to when the mirror captured it, so the
+    revision check in tool_eprint_read compares the right dates."""
+    try:
+        status, headers, body = http_get("%s/%s.pdf" % (MIRROR, pid))
+    except ToolError as e:
+        return None, str(e)
+    if status != 200:
+        return None, "HTTP %s" % status
+    if not body.startswith(b"%PDF-"):
+        return None, "it answered with something other than a PDF"
+
+    def write(tmp):
+        with open(tmp, "wb") as f:
+            f.write(body)
+    path = install_pdf(pid, write)
+    captured = parse_stamp(headers.get("X-Captured-At"))
+    if captured:
+        os.utime(path, (captured.timestamp(), captured.timestamp()))
+    note = "Source: the Open Cryptology mirror (%s/%s, unofficial)%s; cite the ePrint entry." % (
+        MIRROR, pid, ", copy captured " + day(stamp(captured)) if captured else "")
+    if headers.get("X-Withdrawn") == "1":
+        note += " The authors withdrew this paper: say so if you rely on it."
+    return path, note
 
 
 def tool_eprint_read(args):
     pid = paper_id(args.get("paper"))
     max_chars = int(args.get("max_chars", DEFAULT_MAX_CHARS))
     row = index_row(pid) or {}
-    path = adopt_pdf(pid, args["file"]) if args.get("file") else cached_pdf(pid)
-    if not os.path.exists(path):
-        raise ToolError(
-            "No local copy of ePrint %s. ePrint serves PDFs only to web browsers: a Cloudflare check turns scripts "
-            "away and robots.txt disallows automated PDF downloads, so do not try to fetch it another way. Ask the "
-            "user to open %s/%s.pdf in their browser and save it, then call eprint_read again with file set to the "
-            "saved path. eprint_paper gives the abstract and full record meanwhile." % (pid, BASE, pid))
+    path, source = cached_pdf(pid), None
+    filename = os.path.basename(path)
+    download = os.path.join(DOWNLOADS_DIR, filename)
+    if args.get("file"):
+        path = adopt_pdf(pid, args["file"])
+    elif os.path.isfile(download) and (not os.path.isfile(path) or os.path.getmtime(download) > os.path.getmtime(path)):
+        path = adopt_pdf(pid, download)  # a download newer than the cached copy replaces it
+    elif not os.path.isfile(path):
+        path, source = fetch_mirror_pdf(pid)
+        if not path:
+            raise ToolError(
+                "No local copy of ePrint %s, and the Open Cryptology mirror could not supply one (%s). Open "
+                "%s/%s.pdf in your browser, save it as ~/Downloads/%s, and call eprint_read again with the paper "
+                "ID. For another filename or folder, pass its path as file. eprint_paper gives the abstract and "
+                "full record meanwhile." % (pid, source, BASE, pid, filename))
     head = ["ePrint %s: %s" % (pid, row.get("title") or "(title not in local index)")]
     if row.get("authors"):
         head.append("Authors: " + fmt_authors(row["authors"], 12))
     head.append("URL: %s/%s%s" % (BASE, pid, " · License: " + row["license"] if row.get("license") else ""))
+    if source:
+        head.append(source)
     rev = parse_stamp(row.get("updated"))
     if rev and os.path.getmtime(path) < rev.timestamp():
         head.append("Note: this copy predates the paper's latest revision (%s); if that matters, ask the user to "
-                    "save the current PDF." % day(row["updated"]))
+                    "save the current PDF from %s/%s.pdf as ~/Downloads/%s, then read it again."
+                    % (day(row["updated"]), BASE, pid, filename))
     tool = pdftotext_path()
     if not tool:
         return "\n".join(head + [
@@ -807,10 +962,13 @@ def span(pages):
 INSTRUCTIONS = (
     "Search and read the Cryptology ePrint Archive (eprint.iacr.org), the main preprint server for cryptography. "
     "For cryptography papers, search here first with eprint_search: it covers the whole archive, 1996 to today, "
-    "through a local index; work never posted to ePrint needs other sources. Use eprint_paper for a paper's venue, "
-    "keywords, affiliations and BibTeX, and eprint_read for its full text from a PDF the user saved: ePrint serves "
-    "PDFs only to web browsers, so ask the user to save one rather than fetching it another way. ePrint papers are preprints whose claims the editors do not verify; 'Publication "
-    "info' says whether one appeared at a venue. Cite papers as ePrint YYYY/NNN with their URL.")
+    "through a local index; with full_text it searches inside the PDFs, to find where a term or definition appears "
+    "or papers whose abstracts miss your words. Work never posted to ePrint needs other sources. Use eprint_paper for a paper's venue, "
+    "keywords, affiliations and BibTeX, and eprint_read for full text: it reads a PDF the user saved or fetches one "
+    "from Open Cryptology, an unofficial mirror. If neither has the paper, show the user the official PDF link and "
+    "the filename to save in Downloads from the tool's message. ePrint papers are preprints whose claims the "
+    "editors do not verify; 'Publication info' says whether one appeared at a venue. Cite papers as ePrint "
+    "YYYY/NNN with their URL.")
 
 MAX_CHARS_PROP = {"type": "integer", "description": "Truncate the output to this many characters (default 60000)."}
 PAPER_PROP = {"type": "string", "description": "Paper id such as 2022/678, or an eprint.iacr.org or ia.cr link."}
@@ -825,7 +983,12 @@ TOOLS = [
             "matches 'signature'); a hyphenated term such as zero-knowledge matches as a phrase. Also accepts "
             "\"exact phrases\", OR, NOT, parentheses, prefix* and the column filters title:, authors: and abstract:. "
             "Without a query, the filters alone list papers: sort='newest' with since=<date> shows what is new. When "
-            "no paper contains every plain word, it returns papers containing some of them and says so."),
+            "no paper contains every plain word, it returns papers containing some of them and says so. With "
+            "full_text it searches inside the PDFs instead, through the Open Cryptology mirror (opencryptology.org, "
+            "unofficial): by default it ranks papers by title, authors, abstract and PDF text, matching queries of "
+            "four or more words also by meaning, and gives each paper's best page; with sort='newest' or paper it "
+            "lists every PDF page that contains all the words, newest papers first, for finding where a term or "
+            "definition appears. Full-text results come 20 per call."),
         "inputSchema": {"type": "object", "properties": {
             "query": {"type": "string", "description": "Search words or query syntax. Optional when a filter is given."},
             "author": {"type": "string", "description": "Only papers by this author: full name or surname, accents optional, initials allowed (M. Zhandry). Separate several required co-authors with ';'."},
@@ -835,8 +998,10 @@ TOOLS = [
             "since": {"type": "string", "description": "Only papers posted or revised on or after this date, YYYY-MM-DD."},
             "sort": {"type": "string", "enum": ["relevance", "newest", "revised"], "description": "relevance (default with a query); newest = most recently first posted (default without a query); revised = most recently posted or revised."},
             "limit": {"type": "integer", "description": "Results to return, 1 to 50 (default 10)."},
-            "offset": {"type": "integer", "description": "Skip this many results, for paging."},
+            "offset": {"type": "integer", "description": "For paging: the value the previous result's 'More: offset=' line gives."},
             "full_abstracts": {"type": "boolean", "description": "Return whole abstracts instead of the matching excerpt (default false)."},
+            "full_text": {"type": "boolean", "description": "Search the papers' PDF text through the Open Cryptology mirror (needs network). Takes query, paper, year_from and year_to (with sort='newest' or paper) and sort relevance or newest."},
+            "paper": {"type": "string", "description": "With full_text: only this paper (such as 2022/678), to find the PDF pages where the words appear."},
             "max_chars": MAX_CHARS_PROP}},
         "annotations": {"title": "Search ePrint", "readOnlyHint": True, "openWorldHint": True},
     },
@@ -852,16 +1017,18 @@ TOOLS = [
     {
         "name": "eprint_read",
         "description": (
-            "Return the text of one ePrint paper's PDF page by page, from a local copy. ePrint serves PDFs only to web "
-            "browsers, so the user saves https://eprint.iacr.org/YYYY/NNN.pdf and you pass the saved path as file "
-            "once; later calls, in any session, find the copy by paper id. Text comes from pdftotext, so equations "
+            "Return the text of one ePrint paper's PDF page by page. Uses the cached copy, or "
+            "~/Downloads/YYYY-NNN.pdf when that is newer, else fetches the PDF once from Open Cryptology "
+            "(opencryptology.org), an unofficial mirror holding nearly every ePrint paper, and caches it. If none has "
+            "it, the error gives the official link for the user to save in a browser. Pass file to use a PDF saved "
+            "under another name or folder. Text comes from pdftotext, so equations "
             "and tables are rough; the result gives the PDF's path so you can open the pages that matter with your "
             "file reader. Use pages to read part of a long paper, for example the introduction first. Warns when the "
-            "file's first page does not match the paper's title or predates its latest revision, and returns no text "
+            "copy's first page does not match the paper's title or predates its latest revision, and returns no text "
             "if the authors ask AI systems not to read the paper."),
         "inputSchema": {"type": "object", "properties": {
             "paper": PAPER_PROP,
-            "file": {"type": "string", "description": "Path of the PDF the user saved, needed only the first time."},
+            "file": {"type": "string", "description": "Path to a saved PDF, for another filename or folder, or to replace the cached copy."},
             "pages": {"type": "string", "description": "Pages to return, such as '1-5', '1,3,10-12' or '20-' (default all, up to max_chars)."},
             "max_chars": MAX_CHARS_PROP}, "required": ["paper"]},
         "annotations": {"title": "Read ePrint paper", "readOnlyHint": True, "openWorldHint": True},
@@ -939,7 +1106,7 @@ def main():
                 m, count = index_state(con)
                 folder = os.path.join(STATE_DIR, "pdf")
                 pdfs = len([f for f in os.listdir(folder) if f.endswith(".pdf")]) if os.path.isdir(folder) else 0
-                print("index: %s, %d papers, complete=%s, last sync %s; %d saved PDFs" % (
+                print("index: %s, %d papers, complete=%s, last sync %s; %d cached PDFs" % (
                     os.path.join(STATE_DIR, "index.sqlite3"), count, m.get("complete") == "1",
                     m.get("last_sync") or "never", pdfs))
         except ToolError as e:

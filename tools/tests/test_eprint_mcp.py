@@ -303,20 +303,80 @@ class ReadTests(Base):
         p = patch.object(ep.subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(a, 0, self.text.encode(), b''))
         p.start()
         self.addCleanup(p.stop)
-        os.makedirs(os.path.join(self.tmp.name, 'Downloads'))
-        self.saved = os.path.join(self.tmp.name, 'Downloads', '678.pdf')
+        self.downloads = Path(self.tmp.name) / 'Downloads'
+        self.downloads.mkdir()
+        downloads = patch.object(ep, 'DOWNLOADS_DIR', self.downloads)
+        downloads.start()
+        self.addCleanup(downloads.stop)
+        self.saved = self.downloads / '678.pdf'
         with open(self.saved, 'wb') as f:
             f.write(b'%PDF-1.7 fake')
+        self.mirror_urls = []
+        self.mirror = (404, {}, b'No PDF for this paper yet.')
+        p = patch.object(ep, 'http_get', self.fake_mirror)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fake_mirror(self, url, tries=3):
+        self.mirror_urls.append(url)
+        if isinstance(self.mirror, Exception):
+            raise self.mirror
+        return self.mirror
 
     def read(self, **args):
         return ep.tool_eprint_read(args)
 
-    def test_asks_for_a_saved_copy(self):
-        with self.assertRaisesRegex(ep.ToolError, 'open https://eprint.iacr.org/2022/678.pdf in their browser'):
-            self.read(paper='2022/678')
+    def test_asks_for_a_saved_copy_when_the_mirror_has_none(self):
+        for answer, why in [((404, {}, b'missing'), 'HTTP 404'),
+                            ((200, {}, b'<html>Just a moment...'), 'it answered with something other than a PDF'),
+                            (ep.ToolError('network error'), 'network error')]:
+            self.mirror = answer
+            with self.assertRaisesRegex(ep.ToolError, r'mirror could not supply one \(%s.*Open https://eprint\.iacr\.org/2022/678\.pdf '
+                                        r'.*~/Downloads/2022-678\.pdf' % why):
+                self.read(paper='2022/678')
+            folder = os.path.join(self.tmp.name, 'pdf')
+            self.assertEqual(os.listdir(folder) if os.path.isdir(folder) else [], [])  # nothing cached, no temporaries
+        self.assertEqual(self.mirror_urls[0], 'https://opencryptology.org/2022/678.pdf')
+
+    def test_fetches_from_the_mirror_once_with_its_capture_date(self):
+        self.mirror = (200, {'X-Captured-At': '2024-01-14T06:13:34Z'}, b'%PDF-1.7 mirrored')
+        out = self.read(paper='2022/678', pages='1')
+        self.assertIn('Source: the Open Cryptology mirror (https://opencryptology.org/2022/678, unofficial), '
+                      'copy captured 2024-01-14; cite the ePrint entry.', out)
+        self.assertIn('New Constructions of\nCollapsing Hashes', out)
+        self.assertNotIn('predates', out)
+        cached = os.path.join(self.tmp.name, 'pdf', '2022-678.pdf')
+        self.assertEqual(Path(cached).read_bytes(), b'%PDF-1.7 mirrored')
+        self.assertEqual(os.path.getmtime(cached), ep.parse_stamp('2024-01-14T06:13:34Z').timestamp())
+        again = self.read(paper='2022/678', pages='1')
+        self.assertEqual(len(self.mirror_urls), 1)
+        self.assertNotIn('Source:', again)
+
+    def test_mirror_copies_older_than_the_revision_or_withdrawn_are_flagged(self):
+        self.mirror = (200, {'X-Captured-At': '2022-05-30T12:00:00Z', 'X-Withdrawn': '1'}, b'%PDF-1.7 old')
+        out = self.read(paper='2022/678')
+        self.assertIn("predates the paper's latest revision (2022-05-31)", out)
+        self.assertIn('save the current PDF from https://eprint.iacr.org/2022/678.pdf', out)
+        self.assertIn('The authors withdrew this paper', out)
+        named = self.downloads / '2022-678.pdf'  # the user saves ePrint's current PDF: it replaces the mirror's copy
+        named.write_bytes(b'%PDF-1.7 current')
+        out = self.read(paper='2022/678')
+        self.assertNotIn('predates', out)
+        self.assertEqual(Path(self.tmp.name, 'pdf', '2022-678.pdf').read_bytes(), b'%PDF-1.7 current')
+        self.assertEqual(len(self.mirror_urls), 1)
+
+    def test_finds_a_download_by_full_paper_id_and_caches_it(self):
+        named = self.downloads / '2022-678.pdf'
+        self.saved.rename(named)
+        out = self.read(paper='2022/678', pages='1')
+        self.assertIn('New Constructions of\nCollapsing Hashes', out)
+        self.assertTrue(named.is_file())
+        named.unlink()
+        self.assertEqual(self.read(paper='2022/678', pages='1'), out)
+        self.assertEqual(self.mirror_urls, [])
 
     def test_pages_cache_and_continuation(self):
-        out = self.read(paper='2022/678', file=self.saved, pages='2-3', max_chars=80)
+        out = self.read(paper='2022/678', file=str(self.saved), pages='2-3', max_chars=80)
         self.assertIn('Pages 2 of 3.', out)
         self.assertIn('--- page 2 ---\nIntroduction', out)
         self.assertIn("continue with pages='3'", out)
@@ -353,6 +413,87 @@ class ReadTests(Base):
             out = self.read(paper='2022/678', file=self.saved)
         self.assertIn('pdftotext is not installed', out)
         self.assertIn(os.path.join(self.tmp.name, 'pdf', '2022-678.pdf'), out)
+
+
+class FullTextTests(Base):
+    RANKED = {'query': 'collapsing hash', 'total': 41, 'total_all_terms': 12, 'page': 1, 'per_page': 20,
+              'next': 'https://opencryptology.org/api/search?q=collapsing+hash&sort=relevance&page=2', 'results': [
+                  {'id': '2022/678', 'title': 'New Constructions of  Collapsing Hashes', 'authors': ['Mark Zhandry'],
+                   'category': 'Foundations', 'submitted': '2022-05-30T14:42:26Z', 'withdrawn': False, 'match': 'all',
+                   'snippet': 'Collapsing is a post-quantum strengthening',
+                   'best_page': {'page': 7, 'snippet': 'a collapsing hash H from any semi-regular', 'pdf_url': 'x'}},
+                  {'id': '2016/110', 'title': 'Collapse-binding', 'authors': ['Dominique Unruh'], 'category': None,
+                   'submitted': '2016-02-10T00:00:00Z', 'withdrawn': True, 'match': 'some', 'snippet': 'binding',
+                   'best_page': None}]}
+    PAGES = {'query': 'semi-regular id:2022/678', 'total': 3, 'total_is_lower_bound': False, 'per_page': 20,
+             'next': 'https://opencryptology.org/api/fulltext?q=semi-regular+id%3A2022%2F678&cursor=202200678000012',
+             'results': [{'id': '2022/678', 'page': p, 'snippet': 'snippet %d' % p, 'title': 'New Constructions',
+                          'authors': ['Mark Zhandry'], 'withdrawn': False} for p in (3, 12)]}
+
+    def setUp(self):
+        Base.setUp(self)
+        self.urls, self.answer = [], (200, {}, b'{}')
+        p = patch.object(ep, 'http_get', self.fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fake(self, url, tries=3):
+        self.urls.append(url)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def answer_json(self, data, status=200):
+        self.answer = (status, {}, json.dumps(data).encode())
+
+    def query_of(self, url):
+        u = urllib.parse.urlparse(url)
+        return u.path, {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+
+    def test_ranked_papers_with_their_best_page(self):
+        self.answer_json(self.RANKED)
+        out = ep.tool_eprint_search({'query': 'collapsing hash', 'full_text': True})
+        self.assertEqual(self.query_of(self.urls[0]), ('/api/search', {'q': 'collapsing hash', 'sort': 'relevance', 'page': '1'}))
+        self.assertIn('41 papers ranked by title, authors, abstract and PDF text, showing 1–2.', out)
+        self.assertIn('12 contain every word', out)
+        self.assertIn('1. 2022/678 · New Constructions of Collapsing Hashes\n   Mark Zhandry · Foundations · posted 2022-05-30\n'
+                      '   PDF page 7: a collapsing hash H from any semi-regular', out)
+        self.assertIn('2. 2016/110 · Collapse-binding [withdrawn]', out)
+        self.assertIn('More: offset=20.', out)
+        ep.tool_eprint_search({'query': 'collapsing hash', 'full_text': True, 'offset': 20})
+        self.assertEqual(self.query_of(self.urls[1])[1]['page'], '2')
+
+    def test_pages_inside_one_paper_and_by_year(self):
+        self.answer_json(self.PAGES)
+        out = ep.tool_eprint_search({'query': 'semi-regular', 'full_text': True, 'paper': 'ia.cr/2022/678'})
+        self.assertEqual(self.query_of(self.urls[0]), ('/api/fulltext', {'q': 'semi-regular id:2022/678'}))
+        self.assertIn('3 PDF pages contain every word', out)
+        self.assertIn('1. 2022/678 · New Constructions\n   Mark Zhandry\n   PDF page 3: snippet 3\n   PDF page 12: snippet 12', out)
+        self.assertIn('More: offset=202200678000012.', out)
+        self.assertIn("eprint_read(paper, pages='N')", out)
+        ep.tool_eprint_search({'query': '"random oracle"', 'full_text': True, 'sort': 'newest', 'year_from': 2020,
+                               'year_to': 2021, 'offset': 202200678000012})
+        self.assertEqual(self.query_of(self.urls[1]), ('/api/fulltext', {'q': '"random oracle" year:2020..2021',
+                                                                          'cursor': '202200678000012'}))
+
+    def test_unsupported_combinations_and_failures(self):
+        for args, msg in [({'author': 'Zhandry'}, 'cannot filter by author'),
+                          ({'year_from': 2020}, "need sort='newest' or paper"),
+                          ({'sort': 'revised'}, "sort must be 'relevance' or 'newest'"),
+                          ({'query': ''}, 'needs a query')]:
+            with self.assertRaisesRegex(ep.ToolError, msg):
+                ep.tool_eprint_search(dict({'query': 'hash', 'full_text': True}, **args))
+        with self.assertRaisesRegex(ep.ToolError, 'paper works with full_text'):
+            ep.tool_eprint_search({'query': 'hash', 'paper': '2022/678'})
+        self.answer_json({'error': 'bad_query', 'message': 'A fulltext: search can be combined only with id: and year:'}, 400)
+        with self.assertRaisesRegex(ep.ToolError, r'refused the search \(HTTP 400\): A fulltext: search'):
+            ep.tool_eprint_search({'query': 'title:hash', 'full_text': True, 'sort': 'newest'})
+        self.answer = ep.ToolError('network error fetching x: Connection reset by peer')
+        with self.assertRaisesRegex(ep.ToolError, 'could not be reached .*search without full_text'):
+            ep.tool_eprint_search({'query': 'hash', 'full_text': True})
+        self.answer = (200, {}, b'<html>challenge</html>')
+        with self.assertRaisesRegex(ep.ToolError, 'without JSON'):
+            ep.tool_eprint_search({'query': 'hash', 'full_text': True})
 
 
 class ProtocolTests(Base):
