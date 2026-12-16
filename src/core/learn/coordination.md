@@ -17,7 +17,7 @@ Judge actual returns against their assigned work and the whole purpose; add acto
 
 ## Brief delegates
 
-Give a delegate the goal, the original request and artifacts or source pointers, allowed effects, a resource bound and the expected return or stopping condition. Keep the brief concise and non-leading: do not retell the owner's reasoning or preload its diagnosis, preferred answer, arguments or proposed findings; add only context the work needs, labelling a required hypothesis or method with its source. Tell a delegate whose work needs neither Mnemorph's methods nor its memory not to load Mnemorph. A child gains no independent publication authority.
+Give a delegate the goal, the original request and artifacts or source pointers, allowed effects, a resource bound (for time, a clock it can read: models misjudge elapsed time) and the expected return or stopping condition. Keep the brief concise and non-leading: do not retell the owner's reasoning or preload its diagnosis, preferred answer, arguments or proposed findings; add only context the work needs, labelling a required hypothesis or method with its source. Tell a delegate whose work needs neither Mnemorph's methods nor its memory not to load Mnemorph. A child gains no independent publication authority.
 
 ## Own the shape of connected work
 
